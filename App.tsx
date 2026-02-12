@@ -13,11 +13,11 @@ const App: React.FC = () => {
     const saved = localStorage.getItem('querymind_user_schemas');
     return saved ? JSON.parse(saved) : [];
   });
-  
+
   const allSchemas = [...SAMPLE_SCHEMAS, ...userSchemas];
   const [activeSchema, setActiveSchema] = useState<DatabaseSchema>(allSchemas[0]);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  
+
   const [messages, setMessages] = useState<Message[]>([
     {
       id: 'welcome',
@@ -49,16 +49,16 @@ const App: React.FC = () => {
     try {
       // Generate the query and execute on Oracle via FastAPI backend
       const result = await generateQuery(text, activeSchema);
-      
+
       // The FastAPI backend now returns results directly
       const queryResults = result.results || [];
 
       const assistantMessage: Message = {
         id: (Date.now() + 1).toString(),
         role: 'assistant',
-        content: result.explanation,
+        content: result.answer,
         query: result.query,
-        explanation: `Risk Level: ${result.riskLevel} • Connection: ${activeSchema.status || 'Active'}`,
+        explanation: result.explanation,
         results: queryResults,
         timestamp: Date.now()
       };
@@ -96,12 +96,24 @@ const App: React.FC = () => {
     setView('chat');
   };
 
+  const handleDeleteSchema = (id: string) => {
+    const updatedUserSchemas = userSchemas.filter(s => s.id !== id);
+    setUserSchemas(updatedUserSchemas);
+
+    // If we deleted the active schema, switch to the first available one
+    if (activeSchema.id === id) {
+      const allRemaining = [...SAMPLE_SCHEMAS, ...updatedUserSchemas];
+      setActiveSchema(allRemaining[0]);
+    }
+  };
+
   return (
     <div className="flex h-screen w-full bg-slate-950 text-slate-200 overflow-hidden">
-      <Sidebar 
-        currentSchema={activeSchema} 
+      <Sidebar
+        currentSchema={activeSchema}
         userSchemas={userSchemas}
         onSchemaChange={updateSchema}
+        onDeleteSchema={handleDeleteSchema}
         onNewConnection={() => setIsModalOpen(true)}
       />
 
@@ -126,13 +138,13 @@ const App: React.FC = () => {
           </div>
 
           <div className="flex bg-slate-800/50 p-1 rounded-xl border border-slate-700/50">
-            <button 
+            <button
               onClick={() => setView('chat')}
               className={`px-6 py-2 rounded-lg text-xs font-black uppercase tracking-widest transition-all ${view === 'chat' ? 'bg-slate-700 text-white shadow-xl' : 'text-slate-500 hover:text-slate-300'}`}
             >
               Console
             </button>
-            <button 
+            <button
               onClick={() => setView('schema')}
               className={`px-6 py-2 rounded-lg text-xs font-black uppercase tracking-widest transition-all ${view === 'schema' ? 'bg-slate-700 text-white shadow-xl' : 'text-slate-500 hover:text-slate-300'}`}
             >
@@ -142,11 +154,11 @@ const App: React.FC = () => {
         </header>
 
         <div className="flex-1 overflow-hidden relative">
-           <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_120%,rgba(37,99,235,0.08),transparent)] pointer-events-none"></div>
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_120%,rgba(37,99,235,0.08),transparent)] pointer-events-none"></div>
           {view === 'chat' ? (
-            <ChatWindow 
-              messages={messages} 
-              onSendMessage={handleSendMessage} 
+            <ChatWindow
+              messages={messages}
+              onSendMessage={handleSendMessage}
               isProcessing={isProcessing}
             />
           ) : (
@@ -156,9 +168,9 @@ const App: React.FC = () => {
       </main>
 
       {isModalOpen && (
-        <ConnectionModal 
-          onClose={() => setIsModalOpen(false)} 
-          onSave={handleAddSchema} 
+        <ConnectionModal
+          onClose={() => setIsModalOpen(false)}
+          onSave={handleAddSchema}
         />
       )}
     </div>

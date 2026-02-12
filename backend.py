@@ -1,5 +1,5 @@
 """
-FastAPI Backend - LangChain NL2SQL with Oracle
+FastAPI Backend - Ollama NL2SQL with MySQL
 ===============================================
 
 Run this file to start the API server on localhost:8000
@@ -12,12 +12,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional, Literal, Dict, Any
-import oracledb
+import pymysql
 import traceback
 import uvicorn
 import requests
 import json
 import re
+import decimal
+import time
 
 # ============================================================================
 # FASTAPI APP SETUP
@@ -25,7 +27,7 @@ import re
 
 app = FastAPI(
     title="NL2SQL API - FREE with Ollama",
-    description="Natural Language to SQL with Ollama + Qwen2.5-Coder + Oracle (No API Costs!)",
+    description="Natural Language to SQL with Ollama + Qwen2.5-Coder + MySQL (No API Costs!)",
     version="2.0.0"
 )
 
@@ -51,14 +53,51 @@ app.add_middleware(
 OLLAMA_BASE_URL = "http://localhost:11434"  # Default Ollama port
 OLLAMA_MODEL = "qwen2.5-coder:7b-instruct"  # Specialized for SQL generation!
 
-# Oracle Database Configuration
-ORACLE_CONFIG = {
-    "user": "nl2sql",           # Connection name: nl2sql
-    "password": "nl2sql123",     # Password: nl2sql123
+# MySQL Database Configuration
+MYSQL_CONFIG = {
+    "user": "nl2sql",            # MySQL user
+    "password": "NL2SQL@Pass123", # MySQL password
     "host": "localhost",         # Hostname: localhost
-    "port": 1521,                # Port: 1521
-    "service_name": "XEPDB1"     # Service name: XEPDB1
+    "port": 3306,                # Port: 3306
+    "database": "sakila"         # Using the new sakila database
 }
+
+# Currency Exchange Rates (Base: 1 INR) - Will be updated dynamically
+EXCHANGE_RATES = {}
+LAST_RATES_FETCH_TIME = 0
+RATES_CACHE_DURATION = 3600  # 1 hour
+
+def fetch_exchange_rates():
+    """Fetch latest exchange rates from Frankfurter API"""
+    global EXCHANGE_RATES, LAST_RATES_FETCH_TIME
+    
+    # Check if cache is still valid
+    current_time = time.time()
+    if current_time - LAST_RATES_FETCH_TIME < RATES_CACHE_DURATION and EXCHANGE_RATES:
+        return EXCHANGE_RATES
+        
+    print("🔄 Fetching latest exchange rates from Frankfurter API...")
+    try:
+        response = requests.get("https://api.frankfurter.app/latest?from=INR", timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            EXCHANGE_RATES = data.get("rates", {})
+            LAST_RATES_FETCH_TIME = current_time
+            print(f"✅ Successfully fetched {len(EXCHANGE_RATES)} exchange rates (Date: {data.get('date')})")
+            return EXCHANGE_RATES
+        else:
+            print(f"⚠️ Failed to fetch rates: Status {response.status_code}")
+    except Exception as e:
+        print(f"⚠️ Error fetching exchange rates: {str(e)}")
+    
+    # Fallback to hardcoded rates if API fails and cache is empty
+    if not EXCHANGE_RATES:
+        print("⚠️ Using fallback exchange rates")
+        EXCHANGE_RATES = {
+            "USD": 0.012, "EUR": 0.011, "GBP": 0.0094, "JPY": 1.83,
+            "AUD": 0.018, "CAD": 0.016, "SGD": 0.016, "CHF": 0.010, "CNY": 0.086
+        }
+    return EXCHANGE_RATES
 
 # ============================================================================
 # PYDANTIC MODELS
@@ -78,7 +117,7 @@ class DatabaseTable(BaseModel):
     fields: List[DatabaseField]
 
 class DatabaseSchemaModel(BaseModel):
-    id: str = "oracle-live"
+    id: str = "mysql-live"
     name: str
     dialect: str
     items: List[DatabaseTable]
@@ -93,7 +132,11 @@ class ChatRequest(BaseModel):
     message: str
     schema: Optional[Dict[str, Any]] = None
 
+class RawQueryRequest(BaseModel):
+    query: str
+
 class ChatResponse(BaseModel):
+    answer: str
     query: str
     explanation: str
     riskLevel: str
@@ -104,23 +147,10 @@ class ChatResponse(BaseModel):
 # ============================================================================
 
 CURRENT_SCHEMA = DatabaseSchemaModel(
-    id="oracle-live",
-    name="Oracle XEPDB1",
-    dialect="Oracle",
-    items=[
-        DatabaseTable(
-            name="EMPLOYEES",
-            fields=[
-                DatabaseField(name="EMPLOYEE_ID", type="NUMBER", is_primary=True),
-                DatabaseField(name="EMPLOYEE_NAME", type="VARCHAR2(100)"),
-                DatabaseField(name="DEPARTMENT", type="VARCHAR2(50)"),
-                DatabaseField(name="JOB_TITLE", type="VARCHAR2(50)"),
-                DatabaseField(name="SALARY", type="NUMBER(10,2)"),
-                DatabaseField(name="HIRE_DATE", type="DATE"),
-                DatabaseField(name="LOCATION", type="VARCHAR2(50)"),
-            ]
-        )
-    ],
+    id="mysql-live",
+    name="MySQL Database",
+    dialect="MySQL",
+    items=[],
     status="Connected"
 )
 
@@ -186,23 +216,37 @@ def generate_sql_query(natural_language_query: str, schema: DatabaseSchemaModel)
         for table in schema.items
     ])
     
+    # Ensure exchange rates are fresh
+    rates = fetch_exchange_rates()
+    
     # Create prompt for Qwen2.5-Coder
-    prompt = f"""You are an expert Oracle Database Administrator and SQL developer.
+    prompt = f"""You are an expert MySQL Database Administrator and SQL developer.
 
 DATABASE SCHEMA:
 {schema_info}
 
 USER QUESTION: {natural_language_query}
 
-TASK: Convert the user's question into a valid Oracle SQL query.
+TASK: Convert the user's question into a valid MySQL query.
+
+CURRENCY CONVERSION RULES:
+1. If the user mentions ANY currency other than INR (e.g., USD, EUR, GBP), you MUST apply the conversion rate in the SQL query for any monetary columns (like 'amount', 'price', 'rental_rate', 'replacement_cost').
+2. Use these REAL-TIME rates (Base 1 INR):
+{json.dumps(rates, indent=2)}
+- Example for SELECT: amount * {rates.get('USD', 0.012)} AS amount_usd
+- Example for WHERE: amount * {rates.get('USD', 0.012)} BETWEEN 5 AND 10
+- Example for ORDER BY: amount * {rates.get('USD', 0.012)} DESC
 
 RULES:
 1. Use ONLY the exact table and column names from the schema above
-2. Use Oracle SQL syntax (VARCHAR2, NUMBER, ROWNUM, etc.)
+2. Use MySQL syntax (VARCHAR, INT, DECIMAL, LIMIT, etc.)
 3. Generate safe, optimized queries
 4. For SELECT queries, risk level is "Low"
 5. For INSERT/UPDATE queries, risk level is "Medium"  
 6. For DELETE/DROP/TRUNCATE queries, risk level is "High"
+7. IMPORTANT: MySQL is running with 'ONLY_FULL_GROUP_BY'. When using GROUP BY, you MUST include ALL non-aggregated columns from the SELECT list in the GROUP BY clause.
+8. IMPORTANT: For UPDATE/DELETE filters on strings (like names), use 'LIKE' with '%' (e.g., WHERE first_name LIKE '%Sures%') to ensure matches even if the user provides a partial or slightly misspelled name.
+9. If the user asks to update or delete data, ensure the WHERE clause is specific enough to target the right row but flexible enough to handle minor spelling differences.
 
 OUTPUT FORMAT: Return ONLY a valid JSON object (no markdown, no code blocks, no explanation before/after):
 {{
@@ -256,7 +300,7 @@ JSON OUTPUT:"""
         
         # Last resort fallback
         return QueryGenerationResult(
-            query=f"SELECT * FROM {schema.items[0].name if schema.items else 'DUAL'} WHERE ROWNUM <= 10",
+            query=f"SELECT * FROM {schema.items[0].name if schema.items else 'DUAL'} LIMIT 10",
             explanation="Could not parse model response. Showing first 10 records.",
             riskLevel="Low"
         )
@@ -265,44 +309,83 @@ JSON OUTPUT:"""
         print(f"Query generation error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to generate query: {str(e)}")
 
+def generate_answer_from_results(question: str, results: List[Dict[str, Any]]) -> str:
+    """
+    Generate a natural language answer from database results using Ollama
+    """
+    if not results:
+        return "I couldn't find any data matching your request."
+    
+    # Limit results for prompt to avoid context overflow
+    sample_results = results[:10]
+    total_count = len(results)
+    
+    prompt = f"""You are a helpful database assistant.
+USER QUESTION: {question}
+DATABASE RESULTS (Total rows: {total_count}):
+{json.dumps(sample_results, indent=2)}
+
+TASK: Provide a concise, natural language summary of these results.
+- Start with the total count if relevant (e.g., "The total number of rows are {total_count}")
+- Be direct and friendly.
+- Do not mention technical details like SQL or JSON.
+- If the user asked for a specific currency, ensure the answer reflects that currency exactly as shown in the results (e.g., if result is 935.0, say "€935 EUR").
+- Pay close attention to the decimal point and do not add extra zeros.
+
+ANSWER:"""
+
+    try:
+        return call_ollama(prompt)
+    except Exception as e:
+        print(f"Answer generation error: {str(e)}")
+        return f"The total number of rows are {total_count}."
+
 # ============================================================================
-# ORACLE DATABASE FUNCTIONS
+# MYSQL DATABASE FUNCTIONS
 # ============================================================================
 
-def get_oracle_connection():
-    """Create Oracle database connection"""
-    dsn = f"{ORACLE_CONFIG['host']}:{ORACLE_CONFIG['port']}/{ORACLE_CONFIG['service_name']}"
-    return oracledb.connect(
-        user=ORACLE_CONFIG['user'],
-        password=ORACLE_CONFIG['password'],
-        dsn=dsn
+def get_mysql_connection():
+    """Create MySQL database connection"""
+    return pymysql.connect(
+        host=MYSQL_CONFIG['host'],
+        port=MYSQL_CONFIG['port'],
+        user=MYSQL_CONFIG['user'],
+        password=MYSQL_CONFIG['password'],
+        database=MYSQL_CONFIG['database'],
+        cursorclass=pymysql.cursors.DictCursor
     )
 
-def execute_query_on_oracle(sql_query: str) -> List[Dict[str, Any]]:
-    """Execute SQL query on Oracle and return results"""
+def execute_query_on_mysql(sql_query: str) -> List[Dict[str, Any]]:
+    """Execute SQL query on MySQL and return results"""
     connection = None
     cursor = None
     
     try:
-        connection = get_oracle_connection()
+        connection = get_mysql_connection()
         cursor = connection.cursor()
+        
+        # Disable ONLY_FULL_GROUP_BY for this session to handle complex AI-generated queries
+        cursor.execute("SET SESSION sql_mode=(SELECT REPLACE(@@sql_mode,'ONLY_FULL_GROUP_BY',''))")
+        
         cursor.execute(sql_query)
         
         if cursor.description:
-            columns = [col[0] for col in cursor.description]
+            # DictCursor already returns dict, but we need to convert values
             rows = cursor.fetchall()
             
-            # Convert rows to list of dicts for JSON response
+            # Convert MySQL types to JSON-serializable types
             results = []
             for row in rows:
                 row_dict = {}
-                for i, col in enumerate(columns):
-                    value = row[i]
-                    # Convert Oracle types to JSON-serializable types
+                for key, value in row.items():
                     if value is None:
-                        row_dict[col] = None
+                        row_dict[key] = None
+                    elif isinstance(value, (int, float, complex)):
+                        row_dict[key] = value
+                    elif isinstance(value, decimal.Decimal):
+                        row_dict[key] = float(value)
                     else:
-                        row_dict[col] = str(value)
+                        row_dict[key] = str(value)
                 results.append(row_dict)
             
             return results
@@ -319,16 +402,21 @@ def execute_query_on_oracle(sql_query: str) -> List[Dict[str, Any]]:
         if connection:
             connection.close()
 
-def discover_schema_from_oracle() -> DatabaseSchemaModel:
-    """Discover actual schema from Oracle database"""
+def discover_schema_from_mysql() -> DatabaseSchemaModel:
+    """Discover actual schema from MySQL database"""
     
     try:
-        connection = get_oracle_connection()
+        connection = get_mysql_connection()
         cursor = connection.cursor()
         
         # Get all tables
-        cursor.execute("SELECT TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME")
-        table_names = [row[0] for row in cursor.fetchall()]
+        cursor.execute("""
+            SELECT TABLE_NAME 
+            FROM INFORMATION_SCHEMA.TABLES 
+            WHERE TABLE_SCHEMA = %s 
+            ORDER BY TABLE_NAME
+        """, (MYSQL_CONFIG['database'],))
+        table_names = [row['TABLE_NAME'] for row in cursor.fetchall()]
         
         if not table_names:
             cursor.close()
@@ -342,37 +430,28 @@ def discover_schema_from_oracle() -> DatabaseSchemaModel:
             cursor.execute("""
                 SELECT 
                     COLUMN_NAME,
-                    DATA_TYPE || 
-                    CASE 
-                        WHEN DATA_TYPE IN ('VARCHAR2', 'CHAR') THEN '(' || DATA_LENGTH || ')'
-                        WHEN DATA_TYPE = 'NUMBER' AND DATA_PRECISION IS NOT NULL 
-                            THEN '(' || DATA_PRECISION || 
-                                 CASE WHEN DATA_SCALE > 0 THEN ',' || DATA_SCALE ELSE '' END || ')'
-                        ELSE ''
-                    END as FULL_TYPE
-                FROM USER_TAB_COLUMNS
-                WHERE TABLE_NAME = :table_name
-                ORDER BY COLUMN_ID
-            """, table_name=table_name)
+                    COLUMN_TYPE
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = %s
+                AND TABLE_NAME = %s
+                ORDER BY ORDINAL_POSITION
+            """, (MYSQL_CONFIG['database'], table_name))
             
             columns = cursor.fetchall()
             
             # Get primary key columns
             cursor.execute("""
                 SELECT COLUMN_NAME
-                FROM USER_CONS_COLUMNS
-                WHERE CONSTRAINT_NAME IN (
-                    SELECT CONSTRAINT_NAME
-                    FROM USER_CONSTRAINTS
-                    WHERE TABLE_NAME = :table_name
-                    AND CONSTRAINT_TYPE = 'P'
-                )
-            """, table_name=table_name)
+                FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+                WHERE TABLE_SCHEMA = %s
+                AND TABLE_NAME = %s
+                AND CONSTRAINT_NAME = 'PRIMARY'
+            """, (MYSQL_CONFIG['database'], table_name))
             
-            pk_columns = [row[0] for row in cursor.fetchall()]
+            pk_columns = [row['COLUMN_NAME'] for row in cursor.fetchall()]
             
             fields = [
-                DatabaseField(name=col[0], type=col[1], is_primary=(col[0] in pk_columns))
+                DatabaseField(name=col['COLUMN_NAME'], type=col['COLUMN_TYPE'], is_primary=(col['COLUMN_NAME'] in pk_columns))
                 for col in columns
             ]
             
@@ -382,9 +461,9 @@ def discover_schema_from_oracle() -> DatabaseSchemaModel:
         connection.close()
         
         return DatabaseSchemaModel(
-            id="oracle-live",
-            name=f"Oracle {ORACLE_CONFIG['service_name']}",
-            dialect="Oracle",
+            id="mysql-live",
+            name=f"MySQL {MYSQL_CONFIG['database']}",
+            dialect="MySQL",
             items=tables,
             status="Connected"
         )
@@ -401,7 +480,7 @@ def discover_schema_from_oracle() -> DatabaseSchemaModel:
 async def root():
     """Root endpoint - API info"""
     return {
-        "message": "NL2SQL API with LangChain + DeepSeek V3 + Oracle",
+        "message": "NL2SQL API with LangChain + Qwen2.5-Coder + MySQL",
         "version": "1.0.0",
         "endpoints": {
             "chat": "/api/chat",
@@ -425,14 +504,18 @@ async def chat(request: ChatRequest):
             # Convert dict to schema model if provided
             schema = DatabaseSchemaModel(**request.schema)
         
-        # Step 1: Generate SQL using DeepSeek V3
+        # Step 1: Generate SQL using Ollama + Qwen2.5-Coder
         result = generate_sql_query(request.message, schema)
         
-        # Step 2: Execute on Oracle database
-        query_results = execute_query_on_oracle(result.query)
+        # Step 2: Execute on MySQL database
+        query_results = execute_query_on_mysql(result.query)
+        
+        # Step 3: Generate natural language answer
+        answer = generate_answer_from_results(request.message, query_results)
         
         # Return in the format the frontend expects
         return {
+            "answer": answer,
             "query": result.query,
             "explanation": result.explanation,
             "riskLevel": result.riskLevel,
@@ -446,20 +529,42 @@ async def chat(request: ChatRequest):
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/execute-raw")
+async def execute_raw(request: RawQueryRequest):
+    """
+    Execute a raw SQL query directly on the database
+    """
+    try:
+        if not request.query.strip():
+            raise HTTPException(status_code=400, detail="Query cannot be empty")
+        
+        # Execute on MySQL database
+        query_results = execute_query_on_mysql(request.query)
+        
+        return {
+            "success": True,
+            "query": request.query,
+            "results": query_results
+        }
+        
+    except Exception as e:
+        print(f"Error in execute-raw endpoint: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.get("/api/test-connection")
 async def test_connection():
-    """Test Oracle database connection"""
+    """Test MySQL database connection"""
     try:
-        connection = get_oracle_connection()
+        connection = get_mysql_connection()
         cursor = connection.cursor()
-        cursor.execute("SELECT BANNER FROM V$VERSION WHERE ROWNUM = 1")
-        version = cursor.fetchone()[0]
+        cursor.execute("SELECT VERSION()")
+        version = cursor.fetchone()['VERSION()']
         cursor.close()
         connection.close()
         
         return {
             "success": True,
-            "message": f"Connected to Oracle: {ORACLE_CONFIG['host']}:{ORACLE_CONFIG['port']}/{ORACLE_CONFIG['service_name']}",
+            "message": f"Connected to MySQL: {MYSQL_CONFIG['host']}:{MYSQL_CONFIG['port']}/{MYSQL_CONFIG['database']}",
             "version": version
         }
     except Exception as e:
@@ -472,10 +577,10 @@ async def get_schema():
 
 @app.get("/api/discover-schema", response_model=DatabaseSchemaModel)
 async def discover_schema():
-    """Discover schema from Oracle database"""
+    """Discover schema from MySQL database"""
     global CURRENT_SCHEMA
     try:
-        CURRENT_SCHEMA = discover_schema_from_oracle()
+        CURRENT_SCHEMA = discover_schema_from_mysql()
         return CURRENT_SCHEMA
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -486,7 +591,7 @@ async def discover_schema():
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize: Test Ollama connection and discover Oracle schema"""
+    """Initialize: Test Ollama connection and discover MySQL schema"""
     global CURRENT_SCHEMA
     print("\n" + "=" * 80)
     print("🚀 Starting NL2SQL with FREE Local LLM (Ollama + GPU)")
@@ -495,7 +600,7 @@ async def startup_event():
     print(f"✅ API Docs: http://localhost:8000/docs")
     print(f"✅ Model: {OLLAMA_MODEL} (FREE - No API costs!)")
     print(f"✅ Running on: GPU Server")
-    print(f"✅ Oracle: {ORACLE_CONFIG['host']}:{ORACLE_CONFIG['port']}/{ORACLE_CONFIG['service_name']}")
+    print(f"✅ MySQL: {MYSQL_CONFIG['host']}:{MYSQL_CONFIG['port']}/{MYSQL_CONFIG['database']}")
     
     # Test Ollama connection
     print(f"\n🔍 Testing Ollama connection...")
@@ -519,16 +624,19 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️  Ollama test error: {str(e)}")
     
-    # Discover Oracle schema
-    print(f"\n📋 Discovering schema from Oracle...")
+    # Discover MySQL schema
+    print(f"\n📋 Discovering schema from MySQL...")
     try:
-        CURRENT_SCHEMA = discover_schema_from_oracle()
+        CURRENT_SCHEMA = discover_schema_from_mysql()
         print(f"✅ Found {len(CURRENT_SCHEMA.items)} table(s)")
         if len(CURRENT_SCHEMA.items) <= 5:
             print(f"✅ Tables: {', '.join([t.name for t in CURRENT_SCHEMA.items])}")
     except Exception as e:
         print(f"⚠️  Schema discovery: {str(e)}")
         print("⚠️  Using default EMPLOYEES schema")
+    
+    # Fetch initial exchange rates
+    fetch_exchange_rates()
     
     print("\n" + "=" * 80)
     print("🎉 Server ready! Open http://localhost:3000 to chat with your database")

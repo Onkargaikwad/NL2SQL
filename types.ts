@@ -43,6 +43,7 @@ export interface Message {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  answer?: string;
   query?: string;
   explanation?: string;
   timestamp: number;
@@ -50,6 +51,7 @@ export interface Message {
 }
 
 export interface QueryGenerationResult {
+  answer: string;
   query: string;
   explanation: string;
   riskLevel: 'Low' | 'Medium' | 'High';

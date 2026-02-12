@@ -7,11 +7,13 @@ interface SidebarProps {
   currentSchema: DatabaseSchema;
   userSchemas: DatabaseSchema[];
   onSchemaChange: (schema: DatabaseSchema) => void;
+  onDeleteSchema: (id: string) => void;
   onNewConnection: () => void;
 }
 
-const Sidebar: React.FC<SidebarProps> = ({ currentSchema, userSchemas, onSchemaChange, onNewConnection }) => {
+const Sidebar: React.FC<SidebarProps> = ({ currentSchema, userSchemas, onSchemaChange, onDeleteSchema, onNewConnection }) => {
   const allSchemas = [...SAMPLE_SCHEMAS, ...userSchemas];
+  const userSchemaIds = new Set(userSchemas.map(s => s.id));
 
   return (
     <aside className="w-80 h-full border-r border-slate-800 bg-slate-900 flex flex-col overflow-hidden shrink-0">
@@ -29,11 +31,10 @@ const Sidebar: React.FC<SidebarProps> = ({ currentSchema, userSchemas, onSchemaC
                 <button
                   key={s.id}
                   onClick={() => onSchemaChange(s)}
-                  className={`w-full text-left px-3 py-2.5 rounded-lg text-sm flex items-center justify-between transition-colors group ${
-                    currentSchema.id === s.id 
-                      ? 'bg-blue-600/10 text-blue-400 border border-blue-600/30' 
-                      : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200 border border-transparent'
-                  }`}
+                  className={`w-full text-left px-3 py-2.5 rounded-lg text-sm flex items-center justify-between transition-colors group ${currentSchema.id === s.id
+                    ? 'bg-blue-600/10 text-blue-400 border border-blue-600/30'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200 border border-transparent'
+                    }`}
                 >
                   <div className="flex items-center gap-2 overflow-hidden">
                     <svg className={`w-4 h-4 shrink-0 ${currentSchema.id === s.id ? 'text-blue-400' : 'text-slate-600 group-hover:text-slate-400'}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -41,7 +42,23 @@ const Sidebar: React.FC<SidebarProps> = ({ currentSchema, userSchemas, onSchemaC
                     </svg>
                     <span className="truncate">{s.name}</span>
                   </div>
-                  {currentSchema.id === s.id && <div className="w-1.5 h-1.5 rounded-full bg-blue-400" />}
+                  <div className="flex items-center gap-2">
+                    {userSchemaIds.has(s.id) && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteSchema(s.id);
+                        }}
+                        className="p-1.5 rounded-md text-slate-600 hover:text-red-400 hover:bg-red-400/10 transition-all opacity-0 group-hover:opacity-100"
+                        title="Delete Connection"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                        </svg>
+                      </button>
+                    )}
+                    {currentSchema.id === s.id && <div className="w-1.5 h-1.5 rounded-full bg-blue-400" />}
+                  </div>
                 </button>
               ))}
             </div>
@@ -50,7 +67,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentSchema, userSchemas, onSchemaC
           <div>
             <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-widest mb-4">Actions</h3>
             <div className="space-y-2">
-              <button 
+              <button
                 className="w-full flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm bg-blue-600/20 text-blue-400 hover:bg-blue-600 hover:text-white transition-all font-medium border border-blue-600/20"
                 onClick={onNewConnection}
               >
